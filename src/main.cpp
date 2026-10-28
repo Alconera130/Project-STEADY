@@ -11,7 +11,7 @@
 #include "sensors/Lsm6ds3Imu.h"
 
 constexpr uint8_t LEG_COUNT = 6;
-constexpr int SERVO_PINS[LEG_COUNT] = {3, 2, 1, 5, 6, 4};
+constexpr int SERVO_PINS[LEG_COUNT] = {6, 4, 3, 2, 1, 5};
 constexpr float SERVO_MIN_DEG = 0.0f;
 constexpr float SERVO_MAX_DEG = 180.0f;
 
@@ -61,18 +61,25 @@ float maxDampCorrectionDeg = 5.0f;
 float maxTranslationCorrectionMm = 10.0f;
 constexpr float MAX_ALLOWED_DAMP_CORRECTION_DEG = 5.0f;
 constexpr float MAX_ALLOWED_TRANSLATION_CORRECTION_MM = 10.0f;
+constexpr float DEFAULT_MOTION_SMOOTHING_TIME_CONSTANT_S = 0.12f;
+constexpr float MAX_MOTION_SMOOTHING_TIME_CONSTANT_S = 1.0f;
+
+// A time-domain pose follower softens sudden setpoint changes without
+// classifying motion by frequency. A zero time constant bypasses smoothing.
+float motionSmoothingTimeConstantS = DEFAULT_MOTION_SMOOTHING_TIME_CONSTANT_S;
 
 constexpr float ACCEL_HIGHPASS_TIME_CONSTANT_S = 0.25f;
 
-float rollDampSign = 1.0f;
-float pitchDampSign = 1.0f;
-float yawDampSign = 1.0f;
-float swayDampSign = 1.0f;
-float surgeDampSign = 1.0f;
-float heaveDampSign = 1.0f;
+float rollDampSign = -1.0f;
+float pitchDampSign = -1.0f;
+float yawDampSign = -1.0f;
+float swayDampSign = -1.0f;
+float surgeDampSign = -1.0f;
+float heaveDampSign = -1.0f;
 
 // The IMU sees small noise even while stationary. Filtering and a deadband
-// stop the servos chasing that noise; neither reduces a real, larger tremor.
+// stop the servos chasing that noise. Pose smoothing softens commanded motion
+// independently of tremor frequency.
 float gyroFilterTimeConstantS = 0.020f;
 float gyroDeadbandDps = 0.40f;
 constexpr float MAX_GYRO_FILTER_TIME_CONSTANT_S = 0.25f;
@@ -126,6 +133,11 @@ struct LowPassState {
     bool initialized = false;
 };
 
+struct PoseSmoothingState {
+    StewartKinematics::Pose value = {};
+    bool initialized = false;
+};
+
 RatePidState rollPid;
 RatePidState pitchPid;
 RatePidState yawPid;
@@ -138,6 +150,7 @@ HighPassState accelZFilter;
 LowPassState gyroXFilter;
 LowPassState gyroYFilter;
 LowPassState gyroZFilter;
+PoseSmoothingState poseSmoothing;
 
 bool armed = false;
 bool autoCycle = false;
@@ -157,6 +170,7 @@ size_t lineLength = 0;
 void help() {
     Serial.println("ARM | OFF | HOME | AUTO | STOP | POSE x y z roll pitch yaw");
     Serial.println("DAMP ON|OFF|STATUS | LIMITS ON|OFF|STATUS | CALIMU | HELP");
+    Serial.println("SMOOTH <seconds> | SMOOTH STATUS (0 seconds disables pose smoothing)");
     Serial.println("TEMP STATUS | TESTREMINDER");
     Serial.println("PID STATUS | PID <ROLL|PITCH|YAW|SWAY|SURGE|HEAVE> <P> <I> <D>");
     Serial.println("PID <axis> SIGN <-1|1> | PID MAXROT <deg> | PID MAXTRANS <mm>");
@@ -212,6 +226,27 @@ bool moveTo(const StewartKinematics::Pose &userPose, bool report = true) {
     return true;
 }
 
+bool poseIsReachable(const StewartKinematics::Pose &userPose, bool report = true) {
+    float command[LEG_COUNT];
+
+    if (!platform.solveServoCommands(toMechanismPose(userPose), command)) {
+        if (report) Serial.println("ERR: pose is kinematically unreachable");
+        return false;
+    }
+
+    if (servoLimitsEnabled) {
+        for (uint8_t i = 0; i < LEG_COUNT; ++i) {
+            if (command[i] < SERVO_MIN_DEG || command[i] > SERVO_MAX_DEG) {
+                if (report) {
+                    Serial.printf("ERR: leg %u requests %.2f deg\n", i + 1, command[i]);
+                }
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 void resetPids() {
     rollPid = {};
     pitchPid = {};
@@ -240,6 +275,37 @@ float lowPassGyro(float input, LowPassState &state, float dt) {
     const float alpha = dt / (gyroFilterTimeConstantS + dt);
     state.value += alpha * (input - state.value);
     return state.value;
+}
+
+float smoothAngleDegrees(float current, float target, float alpha) {
+    float difference = fmodf(target - current, 360.0f);
+    if (difference > 180.0f) difference -= 360.0f;
+    if (difference < -180.0f) difference += 360.0f;
+    return current + alpha * difference;
+}
+
+StewartKinematics::Pose smoothPose(const StewartKinematics::Pose &target, float dt) {
+    if (!poseSmoothing.initialized) {
+        poseSmoothing.value = target;
+        poseSmoothing.initialized = true;
+        return target;
+    }
+
+    if (motionSmoothingTimeConstantS <= 0.0f) {
+        poseSmoothing.value = target;
+        return target;
+    }
+
+    const float alpha = constrain(
+        dt / (motionSmoothingTimeConstantS + dt), 0.0f, 1.0f);
+    StewartKinematics::Pose &value = poseSmoothing.value;
+    value.x += alpha * (target.x - value.x);
+    value.y += alpha * (target.y - value.y);
+    value.z += alpha * (target.z - value.z);
+    value.roll = smoothAngleDegrees(value.roll, target.roll, alpha);
+    value.pitch = smoothAngleDegrees(value.pitch, target.pitch, alpha);
+    value.yaw = smoothAngleDegrees(value.yaw, target.yaw, alpha);
+    return value;
 }
 
 float ratePid(float rateDps, RatePidState &state, float kp, float ki, float kd,
@@ -383,17 +449,25 @@ void updateMotion() {
     lastControlAt = now;
 
     if (autoCycle) targetPose = automaticPose(now);
-    if (!autoCycle && !dampingEnabled) return;
 
-    const StewartKinematics::Pose corrected =
-        dampedPose(targetPose, constrain(dt, 0.002f, 0.05f));
+    const float controlDt = constrain(dt, 0.002f, 0.05f);
+    const StewartKinematics::Pose corrected = dampedPose(targetPose, controlDt);
+    const PoseSmoothingState previousSmoothing = poseSmoothing;
+    const StewartKinematics::Pose smoothed = smoothPose(corrected, controlDt);
 
-    if (!moveTo(corrected, false)) {
-        if (!moveTo(targetPose, false) && autoCycle && !autoFaultReported) {
-            Serial.printf("ERR: automatic pattern %u is outside the current geometry; cycle stopped\n",
-                          patternIndex + 1);
-            autoFaultReported = true;
-            autoCycle = false;
+    if (!moveTo(smoothed, false)) {
+        // If a transient IMU correction is unreachable, continue toward the
+        // requested pose through the same smoother instead of jumping there.
+        poseSmoothing = previousSmoothing;
+        const StewartKinematics::Pose fallback = smoothPose(targetPose, controlDt);
+        if (!moveTo(fallback, false)) {
+            poseSmoothing = previousSmoothing;
+            if (autoCycle && !autoFaultReported) {
+                Serial.printf("ERR: automatic pattern %u is outside the current geometry; cycle stopped\n",
+                              patternIndex + 1);
+                autoFaultReported = true;
+                autoCycle = false;
+            }
         }
     }
 }
@@ -565,6 +639,8 @@ void command(char *text) {
         armed = true;
         targetPose = platform.homePose();
         targetValid = true;
+        poseSmoothing.value = targetPose;
+        poseSmoothing.initialized = true;
         lastControlAt = 0;
         moveTo(targetPose);
         Serial.println("OK: outputs armed at HOME; use HOME, POSE, or AUTO");
@@ -588,7 +664,10 @@ void command(char *text) {
         targetPose = platform.homePose();
         targetValid = true;
         resetPids();
-        moveTo(targetPose);
+        if (poseIsReachable(targetPose)) {
+            Serial.println(armed ? "OK: smoothing toward HOME"
+                                 : "ERR: outputs are off; type ARM first");
+        }
     } else if (!strcasecmp(text, "DAMP ON")) {
         if (!imuReady) {
             Serial.println("ERR: IMU is not ready");
@@ -596,15 +675,35 @@ void command(char *text) {
             dampingEnabled = true;
             resetPids();
             lastControlAt = 0;
-            Serial.println("OK: rate damping enabled");
+            Serial.println("OK: IMU motion damping enabled");
         }
     } else if (!strcasecmp(text, "DAMP OFF")) {
         dampingEnabled = false;
         resetPids();
-        Serial.println("OK: rate damping disabled");
+        Serial.println("OK: IMU motion damping disabled");
     } else if (!strcasecmp(text, "DAMP STATUS")) {
-        Serial.printf("DAMP=%s IMU=%s\n", dampingEnabled ? "ON" : "OFF",
-                      imuReady ? "READY" : "NOT FOUND");
+        Serial.printf("DAMP=%s IMU=%s SMOOTH=%.3f s\n",
+                      dampingEnabled ? "ON" : "OFF",
+                      imuReady ? "READY" : "NOT FOUND",
+                      motionSmoothingTimeConstantS);
+    } else if (!strcasecmp(text, "SMOOTH STATUS")) {
+        Serial.printf("SMOOTH=%.3f s%s\n", motionSmoothingTimeConstantS,
+                      motionSmoothingTimeConstantS == 0.0f ? " (OFF)" : "");
+    } else if (!strncasecmp(text, "SMOOTH ", 7)) {
+        char *end = nullptr;
+        char *numberStart = text + 7;
+        const float value = strtof(numberStart, &end);
+        const bool parsedNumber = end != numberStart;
+        while (*end == ' ' || *end == '\t') ++end;
+        if (!parsedNumber || *end || !isfinite(value) || value < 0.0f ||
+            value > MAX_MOTION_SMOOTHING_TIME_CONSTANT_S) {
+            Serial.printf("ERR: use SMOOTH <seconds> from 0 to %.1f\n",
+                          MAX_MOTION_SMOOTHING_TIME_CONSTANT_S);
+        } else {
+            motionSmoothingTimeConstantS = value;
+            Serial.printf("OK: pose smoothing set to %.3f s%s\n", value,
+                          value == 0.0f ? " (off)" : "");
+        }
     } else if (!strcasecmp(text, "CALIMU")) {
         if (!imuReady) {
             Serial.println("ERR: IMU is not ready");
@@ -619,10 +718,13 @@ void command(char *text) {
         autoCycle = false;
         StewartKinematics::Pose pose;
         if (parsePose(text, pose)) {
-            targetPose = pose;
-            targetValid = true;
-            resetPids();
-            moveTo(targetPose);
+            if (poseIsReachable(pose)) {
+                targetPose = pose;
+                targetValid = true;
+                resetPids();
+                Serial.println(armed ? "OK: target accepted; smoothing toward pose"
+                                     : "ERR: outputs are off; type ARM first");
+            }
         } else {
             Serial.println("ERR: use POSE x y z roll pitch yaw");
         }
