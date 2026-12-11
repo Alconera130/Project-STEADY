@@ -11,7 +11,7 @@
 #include "sensors/Lsm6ds3Imu.h"
 
 constexpr uint8_t LEG_COUNT = 6;
-constexpr int SERVO_PINS[LEG_COUNT] = {3, 2, 1, 5, 6, 4};
+constexpr int SERVO_PINS[LEG_COUNT] = {3, 2, 1, 20, 6, 4};
 constexpr float SERVO_MIN_DEG = 0.0f;
 constexpr float SERVO_MAX_DEG = 180.0f;
 
@@ -86,6 +86,13 @@ constexpr float TRANSLATION_VELOCITY_WASHOUT_S = 0.35f;
 constexpr float MAX_TRANSLATION_VELOCITY_GS = 0.20f;
 
 constexpr float GRAVITY_MM_PER_S2 = 9806.65f;
+constexpr float GRAVITY_M_PER_S2 = 9.80665f;
+
+// Body-frame vector from the end effector to the IMU. Assumes IMU axes match
+// mechanism axes, +Z points up, and the sensor is centered in X/Y.
+constexpr float IMU_OFFSET_X_M = 0.0f;
+constexpr float IMU_OFFSET_Y_M = 0.0f;
+constexpr float IMU_OFFSET_Z_M = -0.07227f;
 
 LeakyVelocityState swayVelocity;
 LeakyVelocityState surgeVelocity;
@@ -126,6 +133,13 @@ struct LowPassState {
     bool initialized = false;
 };
 
+struct AngularRateState {
+    float xRadS = 0.0f;
+    float yRadS = 0.0f;
+    float zRadS = 0.0f;
+    bool initialized = false;
+};
+
 RatePidState rollPid;
 RatePidState pitchPid;
 RatePidState yawPid;
@@ -138,6 +152,7 @@ HighPassState accelZFilter;
 LowPassState gyroXFilter;
 LowPassState gyroYFilter;
 LowPassState gyroZFilter;
+AngularRateState angularRateState;
 
 bool armed = false;
 bool autoCycle = false;
@@ -212,6 +227,54 @@ bool moveTo(const StewartKinematics::Pose &userPose, bool report = true) {
     return true;
 }
 
+bool poseHasValidServoCommands(const StewartKinematics::Pose &userPose) {
+    float command[LEG_COUNT];
+    if (!platform.solveServoCommands(toMechanismPose(userPose), command)) return false;
+
+    if (servoLimitsEnabled) {
+        for (uint8_t i = 0; i < LEG_COUNT; ++i) {
+            if (command[i] < SERVO_MIN_DEG || command[i] > SERVO_MAX_DEG) return false;
+        }
+    }
+    return true;
+}
+
+StewartKinematics::Pose interpolatePose(const StewartKinematics::Pose &from,
+                                        const StewartKinematics::Pose &to,
+                                        float fraction) {
+    return {from.x + (to.x - from.x) * fraction,
+            from.y + (to.y - from.y) * fraction,
+            from.z + (to.z - from.z) * fraction,
+            from.roll + (to.roll - from.roll) * fraction,
+            from.pitch + (to.pitch - from.pitch) * fraction,
+            from.yaw + (to.yaw - from.yaw) * fraction};
+}
+
+bool moveToBestDampedPose(const StewartKinematics::Pose &base,
+                          const StewartKinematics::Pose &corrected) {
+    if (moveTo(corrected, false)) return true;
+
+    // Preserve as much of the measured counter-motion as the servo workspace
+    // allows instead of dropping the whole correction after one failed IK.
+    if (!poseHasValidServoCommands(base)) return false;
+
+    float low = 0.0f;
+    float high = 1.0f;
+    StewartKinematics::Pose best = base;
+    constexpr uint8_t SEARCH_STEPS = 10;
+    for (uint8_t i = 0; i < SEARCH_STEPS; ++i) {
+        const float fraction = (low + high) * 0.5f;
+        const StewartKinematics::Pose candidate = interpolatePose(base, corrected, fraction);
+        if (poseHasValidServoCommands(candidate)) {
+            low = fraction;
+            best = candidate;
+        } else {
+            high = fraction;
+        }
+    }
+    return moveTo(best, false);
+}
+
 void resetPids() {
     rollPid = {};
     pitchPid = {};
@@ -225,6 +288,7 @@ void resetPids() {
     gyroXFilter = {};
     gyroYFilter = {};
     gyroZFilter = {};
+    angularRateState = {};
     swayVelocity = {};
     surgeVelocity = {};
     heaveVelocity = {};
@@ -263,6 +327,45 @@ float highPassAccel(float accelG, HighPassState &state, float dt) {
     const float alpha = dt / (ACCEL_HIGHPASS_TIME_CONSTANT_S + dt);
     state.lowPass += alpha * (accelG - state.lowPass);
     return accelG - state.lowPass;
+}
+
+void compensateAccelForImuOffset(float gyroXDps, float gyroYDps, float gyroZDps,
+                                 float dt, float &accelXG, float &accelYG,
+                                 float &accelZG) {
+    constexpr float D2R = DEG_TO_RAD;
+    const float omegaX = gyroXDps * D2R;
+    const float omegaY = gyroYDps * D2R;
+    const float omegaZ = gyroZDps * D2R;
+
+    float alphaX = 0.0f;
+    float alphaY = 0.0f;
+    float alphaZ = 0.0f;
+    if (angularRateState.initialized) {
+        alphaX = (omegaX - angularRateState.xRadS) / dt;
+        alphaY = (omegaY - angularRateState.yRadS) / dt;
+        alphaZ = (omegaZ - angularRateState.zRadS) / dt;
+    } else {
+        angularRateState.initialized = true;
+    }
+    angularRateState.xRadS = omegaX;
+    angularRateState.yRadS = omegaY;
+    angularRateState.zRadS = omegaZ;
+
+    // A sensor displaced by r measures a = a_effector + alpha×r + omega×(omega×r).
+    const float tangentX = alphaY * IMU_OFFSET_Z_M - alphaZ * IMU_OFFSET_Y_M;
+    const float tangentY = alphaZ * IMU_OFFSET_X_M - alphaX * IMU_OFFSET_Z_M;
+    const float tangentZ = alphaX * IMU_OFFSET_Y_M - alphaY * IMU_OFFSET_X_M;
+
+    const float omegaCrossRX = omegaY * IMU_OFFSET_Z_M - omegaZ * IMU_OFFSET_Y_M;
+    const float omegaCrossRY = omegaZ * IMU_OFFSET_X_M - omegaX * IMU_OFFSET_Z_M;
+    const float omegaCrossRZ = omegaX * IMU_OFFSET_Y_M - omegaY * IMU_OFFSET_X_M;
+    const float centripetalX = omegaY * omegaCrossRZ - omegaZ * omegaCrossRY;
+    const float centripetalY = omegaZ * omegaCrossRX - omegaX * omegaCrossRZ;
+    const float centripetalZ = omegaX * omegaCrossRY - omegaY * omegaCrossRX;
+
+    accelXG -= (tangentX + centripetalX) / GRAVITY_M_PER_S2;
+    accelYG -= (tangentY + centripetalY) / GRAVITY_M_PER_S2;
+    accelZG -= (tangentZ + centripetalZ) / GRAVITY_M_PER_S2;
 }
 
 float leakyVelocityFromAccel(float highPassedAccelG,
@@ -304,9 +407,16 @@ StewartKinematics::Pose dampedPose(const StewartKinematics::Pose &base, float dt
     result.yaw += ratePid(gyroZ, yawPid, yawTuning.kp, yawTuning.ki, yawTuning.kd,
                           yawDampSign, dt);
 
-    const float accelX = highPassAccel(sample.accelGX, accelXFilter, dt);
-    const float accelY = highPassAccel(sample.accelGY, accelYFilter, dt);
-    const float accelZ = highPassAccel(sample.accelGZ, accelZFilter, dt);
+    float accelXAtEffectorG = sample.accelGX;
+    float accelYAtEffectorG = sample.accelGY;
+    float accelZAtEffectorG = sample.accelGZ;
+    compensateAccelForImuOffset(gyroX, gyroY, gyroZ, dt,
+                                accelXAtEffectorG, accelYAtEffectorG,
+                                accelZAtEffectorG);
+
+    const float accelX = highPassAccel(accelXAtEffectorG, accelXFilter, dt);
+    const float accelY = highPassAccel(accelYAtEffectorG, accelYFilter, dt);
+    const float accelZ = highPassAccel(accelZAtEffectorG, accelZFilter, dt);
 
     const float velocityX = leakyVelocityFromAccel(accelX, swayVelocity, dt);
     const float velocityY = leakyVelocityFromAccel(accelY, surgeVelocity, dt);
@@ -388,7 +498,7 @@ void updateMotion() {
     const StewartKinematics::Pose corrected =
         dampedPose(targetPose, constrain(dt, 0.002f, 0.05f));
 
-    if (!moveTo(corrected, false)) {
+    if (!moveToBestDampedPose(targetPose, corrected)) {
         if (!moveTo(targetPose, false) && autoCycle && !autoFaultReported) {
             Serial.printf("ERR: automatic pattern %u is outside the current geometry; cycle stopped\n",
                           patternIndex + 1);
@@ -484,8 +594,8 @@ bool processPidCommand(char *text) {
 
         rollDampSign = pitchDampSign = yawDampSign = 1.0f;
         swayDampSign = surgeDampSign = heaveDampSign = 1.0f;
-        maxDampCorrectionDeg = 0.5f;
-        maxTranslationCorrectionMm = 0.5f;
+        maxDampCorrectionDeg = MAX_ALLOWED_DAMP_CORRECTION_DEG;
+        maxTranslationCorrectionMm = MAX_ALLOWED_TRANSLATION_CORRECTION_MM;
         gyroFilterTimeConstantS = 0.020f;
         gyroDeadbandDps = 0.40f;
         resetPids();
